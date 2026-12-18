@@ -1,12 +1,19 @@
-# ASPIRE v0.1 DMPO submission image.
+# ASPIRE DMPO submission image, v0.2.
 #
-# Starts from the CaP-Agent0 reference image, whose client stack and perception sidecars
-# are unchanged since it was built, and replaces the agent code and the model server.
-# Weights are mounted through submission.yaml; none are in the image.
+# Starts from the v0.1 image (README.md) and replaces its agent code with the competition CaP-X at the commit in
+# README.md, with make_tree.py applied. Weights are mounted through submission.yaml; none are in the image.
 #
-# Build on a compute node from the staged directory: see build.sh.
+# Where each part of the image comes from:
+#   v0.1 image  /opt/venv-serve                   vLLM 0.26.0, the model server v0.1 was evaluated with
+#               /workspace/capx/capx/third_party  sam3, contact_graspnet_pytorch, pyroki snippets, b1k assets
+#               /workspace/capx/aspire            the chat template and serve-requirements.txt of the v0.1 server
+#               /workspace/capx/capx.egg-info     the editable install of capx (it points at /workspace/capx)
+#               system python                     the client packages (the same pins as the reference image's .def)
+#   this build  /workspace/capx/{capx,env_configs,taskpacks,docker,pyproject.toml,README.md}  CaP-X + make_tree.py
+#               /workspace/capx/entrypoint.sh     entrypoint.sh
+#
+# Build on a compute node: see build.sh.
 
-# v0.1 was built on the evaluation team's CaP-Agent0 reference image of 2026-10-15; build.sh fills in its path.
 Bootstrap: localimage
 From: {{ BASE_IMAGE }}
 
@@ -17,41 +24,51 @@ From: {{ BASE_IMAGE }}
     docker /workspace/capx_new/docker
     pyproject.toml /workspace/capx_new/pyproject.toml
     README.md /workspace/capx_new/README.md
-    aspire /workspace/capx_new/aspire
     entrypoint.sh /workspace/capx_new/entrypoint.sh
 
 %post
     set -eu
-    # --- agent code: everything except the third-party checkouts, unchanged since the base ---
-    mv /workspace/capx/capx/third_party /workspace/third_party_keep
-    rm -rf /workspace/capx/capx /workspace/capx/env_configs /workspace/capx/taskpacks /workspace/capx/docker
+    # --- agent code: drop every file of the v0.1 tree except the parts listed above --------
+    keep=/workspace/keep
+    mkdir -p "${keep}"
+    mv /workspace/capx/capx/third_party /workspace/capx/aspire /workspace/capx/capx.egg-info "${keep}/"
+    rm -rf /workspace/capx
+    mkdir -p /workspace/capx
     cp -a /workspace/capx_new/. /workspace/capx/
     rm -rf /workspace/capx_new /workspace/capx/capx/third_party
-    mv /workspace/third_party_keep /workspace/capx/capx/third_party
-
-    # The R1Pro shim reads b1k/assets/r1pro_ik.urdf; the base image predates that.
-    mkdir -p /tmp/b1k
-    git clone --filter=blob:none --no-checkout https://github.com/qingh097/b1k.git /tmp/b1k
-    git -C /tmp/b1k sparse-checkout set assets
-    git -C /tmp/b1k checkout 272ec5ca9936453c4a8fd335c4dfba61245e33ca
-    mkdir -p /workspace/capx/capx/third_party/b1k
-    cp -a /tmp/b1k/assets /workspace/capx/capx/third_party/b1k/assets
-    rm -rf /tmp/b1k
-
-    # --- model server: the exact package set the v0.1 evaluation served from ----------------
-    rm -rf /opt/venv-serve
-    python -m venv /opt/venv-serve
-    /opt/venv-serve/bin/pip install --no-cache-dir --upgrade pip
-    /opt/venv-serve/bin/pip install --no-cache-dir --no-deps \
-        --extra-index-url https://download.pytorch.org/whl/cu130 \
-        -r /workspace/capx/aspire/serve-requirements.txt
-    /opt/venv-serve/bin/python -c "import vllm, torch, transformers; print(vllm.__version__, torch.__version__, transformers.__version__); assert torch.__version__ == \"2.11.0+cu130\""
+    mv "${keep}/third_party" /workspace/capx/capx/third_party
+    mv "${keep}/aspire" "${keep}/capx.egg-info" /workspace/capx/
+    rmdir "${keep}"
 
     chmod +x /workspace/capx/entrypoint.sh
-    chmod -R a+rX /workspace/capx /opt/venv-serve
+    chmod -R a+rX /workspace/capx
+
+    # --- checks: the agent code imports, and every config the runner reads loads ----------
+    cd /workspace/capx
+    python - <<'PY'
+from pathlib import Path
+
+from capx.integrations import list_apis
+from capx.submission.interfaces import load_submission_config, load_task_run_config
+
+gateway = Path("/workspace/capx/env_configs/gateway")
+cfg = load_submission_config(str(gateway / "runner.yaml"))
+paths = {Path(e.config) for e in cfg.task_map} | set(gateway.glob("*.yaml"))
+paths.discard(gateway / "runner.yaml")
+apis = set(list_apis())
+for path in sorted(paths):
+    task = load_task_run_config(str(path))
+    missing = set(task.apis) - apis
+    assert not missing, f"{path.name}: unregistered APIs {missing}"
+    assert all("socket" in s and "port" not in s for s in task.api_servers), path.name
+print("[aspire] runner.yaml and", len(paths), "task configs load; simulator_lanes", cfg.simulator_lanes)
+PY
+    test "$(sha256sum /workspace/capx/aspire/qwen38_low_reasoning.jinja | cut -d' ' -f1)" = \
+        e1960ce0434778bee2c1059c74377a5a8748e88ca6f710da5ce66ccf3caaf84c
+    /opt/venv-serve/bin/python -c "import vllm; assert vllm.__version__ == '0.26.0', vllm.__version__"
 
 %runscript
     exec /workspace/capx/entrypoint.sh "$@"
 
 %labels
-    capx.role submission-aspire-v0.1-dmpo
+    capx.role submission-aspire-v0.2-dmpo

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Entrypoint of the ASPIRE v0.1 DMPO submission image.
+# Entrypoint of the ASPIRE DMPO submission image (v0.2).
 #
 # Serves the models the way the v0.1 evaluation did, on one B300: a scene-description
 # server (thinking on, low effort), a code-writing server (thinking off, with the DMPO
 # adapter) and Molmo2-8B for pointing. Then runs the agent against the gateway.
 # capx.submission.runner starts the perception and IK servers each task config lists.
+#
+# Every server listens on a Unix socket in CAPX_SOCKET_DIR (a 0700 directory), never on
+# a TCP port: vdm.sock, code.sock and molmo.sock here, sam3/graspnet/pyroki.sock from the
+# runner. v0.1 served the same three models on TCP 8110, 8111 and 8123.
 #
 # Env:
 #   CAPX_MODEL_PATH       Qwen3.8-27B weights (submission.yaml `weights`)
@@ -15,6 +19,7 @@
 #   CAPX_SERVE_TIMEOUT_S  how long to wait for each server (default 1800)
 #   CAPX_RUNNER_CONFIG    runner YAML (default env_configs/gateway/runner.yaml)
 #   CAPX_OUTPUT_DIR       writable directory for logs and artifacts (bound in)
+#   CAPX_SOCKET_DIR       0700 directory for the sockets (default $HOME/.capx/sockets)
 set -euo pipefail
 cd /workspace/capx
 
@@ -26,13 +31,19 @@ MOLMO_PATH="${CAPX_MOLMO_PATH:?CAPX_MOLMO_PATH is required}"
 LORA_NAME=dmpo-all
 TEMPLATE=/workspace/capx/aspire/qwen38_low_reasoning.jinja
 RUNNER_CONFIG="${CAPX_RUNNER_CONFIG:-env_configs/gateway/runner.yaml}"
-VDM_PORT=8110
-CODE_PORT=8111
-# Not 8122: libero_reduced.py lists point_prompt_molmo only if 8122 answers, and the
-# adapter was trained on LIBERO prompts without it, because v0.1 served Molmo elsewhere.
-MOLMO_PORT=8123
+[[ "${RUNNER_CONFIG}" = /* ]] || RUNNER_CONFIG="/workspace/capx/${RUNNER_CONFIG}"
 SERVE_TIMEOUT_S="${CAPX_SERVE_TIMEOUT_S:-1800}"
-SERVE=(/opt/venv-serve/bin/python -m vllm.entrypoints.openai.api_server --host 127.0.0.1)
+SERVE=(/opt/venv-serve/bin/python -m vllm.entrypoints.openai.api_server)
+
+export CAPX_SOCKET_DIR="$(realpath -m "${CAPX_SOCKET_DIR:-${HOME}/.capx/sockets}")"
+# Creates the directory 0700, refuses one other users can enter, and checks the
+# socket paths fit the kernel's limit.
+read -r VDM_SOCKET CODE_SOCKET MOLMO_SOCKET < <(python -c '
+from capx.utils.unix_http import ensure_private_dir, resolve_socket
+paths = [resolve_socket(n) for n in ("vdm.sock", "code.sock", "molmo.sock")]
+ensure_private_dir(paths[0].parent)
+print(*paths)
+')
 
 LOGS="${CAPX_AGENT_LOG_DIR:-${CAPX_OUTPUT_DIR:-/tmp/capx-aspire}/logs}"
 mkdir -p "${LOGS}"
@@ -48,16 +59,30 @@ export PYTORCH_JIT=0
 export PYTORCH_NVFUSER_DISABLE=1
 export TORCH_CUDA_ARCH_LIST=10.0
 export TOKENIZERS_PARALLELISM=false
-export CAPX_MOLMO_URL="http://127.0.0.1:${MOLMO_PORT}/v1"
+# The Robosuite APIs point with Molmo through this URL. The LIBERO skill library of
+# v0.1 lists point_prompt_molmo only if TCP 127.0.0.1:8122 answers; nothing listens
+# there, as in v0.1, because the adapter was trained on LIBERO prompts without it.
+export CAPX_MOLMO_URL="http+unix://molmo.sock/v1"
 export CAPX_MOLMO_MODEL="${MOLMO_MODEL}"
 
 PIDS=()
 trap 'kill "${PIDS[@]}" 2>/dev/null || true' EXIT
 
-wait_up() {  # name pid port log
-    local name=$1 pid=$2 port=$3 log=$4
+free_socket() {  # socket: vLLM binds the socket itself and fails on a file a dead server left
+    local socket=$1 rc=0
+    [[ -S "${socket}" ]] || return 0
+    curl -s -o /dev/null --max-time 5 --unix-socket "${socket}" http://localhost/ || rc=$?
+    if (( rc != 7 )); then
+        echo "[aspire] a server is already listening on ${socket}" >&2
+        exit 1
+    fi
+    rm -f "${socket}"
+}
+
+wait_up() {  # name pid socket log
+    local name=$1 pid=$2 socket=$3 log=$4
     local deadline=$(( SECONDS + SERVE_TIMEOUT_S ))
-    until curl -sf "http://127.0.0.1:${port}/health" > /dev/null 2>&1; do
+    until curl -sf --max-time 10 --unix-socket "${socket}" "http://localhost/health" > /dev/null 2>&1; do
         if ! kill -0 "${pid}" 2>/dev/null; then
             echo "[aspire] ${name} died during startup; last log lines:" >&2
             tail -40 "${log}" >&2
@@ -74,21 +99,23 @@ wait_up() {  # name pid port log
 }
 
 # One at a time: two servers starting together each count the other's weights as used
-# memory while sizing the KV cache, and fail.
-"${SERVE[@]}" --port "${VDM_PORT}" \
+# memory while sizing the KV cache, and fail. The umask keeps each socket owner-only.
+free_socket "${VDM_SOCKET}"
+( umask 077; exec "${SERVE[@]}" --uds "${VDM_SOCKET}" \
     --model "${MODEL_PATH}" --served-model-name "${MODEL}" \
     --dtype bfloat16 --max-model-len 262144 \
     --gpu-memory-utilization "${CAPX_VDM_GPU_UTIL:-0.30}" --max-num-seqs 8 \
     --reasoning-parser qwen3 \
     --attention-backend TRITON_ATTN --mm-encoder-attn-backend TORCH_SDPA \
     --limit-mm-per-prompt '{"image": 16, "video": 2}' \
-    --chat-template "${TEMPLATE}" > "${LOGS}/vllm_vdm.log" 2>&1 &
+    --chat-template "${TEMPLATE}" ) > "${LOGS}/vllm_vdm.log" 2>&1 &
 PIDS+=($!)
-wait_up "scene-description server" "$!" "${VDM_PORT}" "${LOGS}/vllm_vdm.log"
+wait_up "scene-description server" "$!" "${VDM_SOCKET}" "${LOGS}/vllm_vdm.log"
 
 # No reasoning parser here: thinking is off, so the raw output is the answer, which is
 # what the adapter was trained on.
-"${SERVE[@]}" --port "${CODE_PORT}" \
+free_socket "${CODE_SOCKET}"
+( umask 077; exec "${SERVE[@]}" --uds "${CODE_SOCKET}" \
     --model "${MODEL_PATH}" --served-model-name "${MODEL}" \
     --dtype bfloat16 --max-model-len 262144 \
     --gpu-memory-utilization "${CAPX_CODE_GPU_UTIL:-0.30}" --max-num-seqs 8 \
@@ -97,26 +124,26 @@ wait_up "scene-description server" "$!" "${VDM_PORT}" "${LOGS}/vllm_vdm.log"
     --chat-template "${TEMPLATE}" \
     --default-chat-template-kwargs '{"enable_thinking": false}' \
     --enable-lora --max-lora-rank 32 --max-loras 1 \
-    --lora-modules "${LORA_NAME}=${ADAPTER_PATH}" > "${LOGS}/vllm_code.log" 2>&1 &
+    --lora-modules "${LORA_NAME}=${ADAPTER_PATH}" ) > "${LOGS}/vllm_code.log" 2>&1 &
 PIDS+=($!)
-wait_up "code-writing server" "$!" "${CODE_PORT}" "${LOGS}/vllm_code.log"
+wait_up "code-writing server" "$!" "${CODE_SOCKET}" "${LOGS}/vllm_code.log"
 
-"${SERVE[@]}" --port "${MOLMO_PORT}" \
+free_socket "${MOLMO_SOCKET}"
+( umask 077; exec "${SERVE[@]}" --uds "${MOLMO_SOCKET}" \
     --model "${MOLMO_PATH}" --served-model-name "${MOLMO_MODEL}" \
     --dtype bfloat16 --max-model-len 16384 \
     --gpu-memory-utilization "${CAPX_MOLMO_GPU_UTIL:-0.28}" --max-num-seqs 8 \
     --trust-remote-code --enforce-eager \
     --attention-backend TRITON_ATTN --max-num-batched-tokens 32768 \
-    --mm-encoder-attn-backend TORCH_SDPA > "${LOGS}/vllm_molmo.log" 2>&1 &
+    --mm-encoder-attn-backend TORCH_SDPA ) > "${LOGS}/vllm_molmo.log" 2>&1 &
 PIDS+=($!)
-wait_up "Molmo server" "$!" "${MOLMO_PORT}" "${LOGS}/vllm_molmo.log"
+wait_up "Molmo server" "$!" "${MOLMO_SOCKET}" "${LOGS}/vllm_molmo.log"
 
 # Run from a writable directory: the agent executes generated code that saves files by
-# relative path. task_map entries are relative too, so keep them reachable.
+# relative path. task_map entries resolve against the runner config's directory.
 OUT="${CAPX_OUTPUT_DIR:-/tmp/capx-aspire/outputs}"
 mkdir -p "${OUT}"
-ln -sfn /workspace/capx/env_configs "${OUT}/env_configs"
 cd "${OUT}"
 python -m capx.submission.run \
-    --config-path "/workspace/capx/${RUNNER_CONFIG#/workspace/capx/}" \
+    --config-path "${RUNNER_CONFIG}" \
     --output-dir "${OUT}" "$@"
