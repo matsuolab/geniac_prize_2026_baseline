@@ -16,6 +16,7 @@ gateway との接続が切れたレーンを繋ぎ直す client(同 PR #56)が�
     (`vdm.sock`、`code.sock`、`molmo.sock`、`sam3.sock`、`graspnet.sock`、`pyroki.sock`)
   - `runner.yaml` を main の schema に合わせた(`gateway_host`・`gateway_port` を外し、URL を `http+unix://` にした)
   - BEHAVIOR の同時実行を 4 までにした(`simulator_lanes`)。v0.1 は最大 8 で、待ちになった試行が無効になった
+  - コード生成の server を v0.1b と同じ大きさにした(GPU memory 0.30 → 0.48、同時に処理する要求 8 → 32、Molmo は 0.28 → 0.12)。v0.1 の設定では、Robosuite の ensemble の要求がこの server に溜まり、時間の上限に当たっていた
   - task_map の 7 行は v0.1 と同じ。main の runner は v0.1 と同じく task_id の完全一致で選ぶので、task_id に変種の名前が
     付く pack(`cube_stack__object_position_shift` など)では、v0.1 と同じく gateway の指示文の config で動く
   - v0.1 が足していた `VLM_MODELS` の 2 行と `reasoning_effort` は外した。main では trial がどちらも読まず、

@@ -16,6 +16,7 @@
 #   CAPX_MOLMO_PATH       Molmo2-8B weights
 #   CAPX_SAM3_CHECKPOINT  sam3.pt, read by the SAM3 server the runner starts
 #   CAPX_VDM_GPU_UTIL / CAPX_CODE_GPU_UTIL / CAPX_MOLMO_GPU_UTIL  memory shares
+#   CAPX_CODE_MAX_SEQS    requests the code-writing server runs at once (default 32)
 #   CAPX_SERVE_TIMEOUT_S  how long to wait for each server (default 1800)
 #   CAPX_RUNNER_CONFIG    runner YAML (default env_configs/gateway/runner.yaml)
 #   CAPX_OUTPUT_DIR       writable directory for logs and artifacts (bound in)
@@ -113,12 +114,14 @@ PIDS+=($!)
 wait_up "scene-description server" "$!" "${VDM_SOCKET}" "${LOGS}/vllm_vdm.log"
 
 # No reasoning parser here: thinking is off, so the raw output is the answer, which is
-# what the adapter was trained on.
+# what the adapter was trained on. Robosuite's ensemble sends 9 requests per decision from
+# every lane, so this server gets the larger share (as v0.1b): at 0.30 and 8 requests at
+# once, requests queued up and trials ran out of Robosuite's time budget.
 free_socket "${CODE_SOCKET}"
 ( umask 077; exec "${SERVE[@]}" --uds "${CODE_SOCKET}" \
     --model "${MODEL_PATH}" --served-model-name "${MODEL}" \
     --dtype bfloat16 --max-model-len 262144 \
-    --gpu-memory-utilization "${CAPX_CODE_GPU_UTIL:-0.30}" --max-num-seqs 8 \
+    --gpu-memory-utilization "${CAPX_CODE_GPU_UTIL:-0.48}" --max-num-seqs "${CAPX_CODE_MAX_SEQS:-32}" \
     --attention-backend TRITON_ATTN --mm-encoder-attn-backend TORCH_SDPA \
     --limit-mm-per-prompt '{"image": 16, "video": 2}' \
     --chat-template "${TEMPLATE}" \
@@ -132,7 +135,7 @@ free_socket "${MOLMO_SOCKET}"
 ( umask 077; exec "${SERVE[@]}" --uds "${MOLMO_SOCKET}" \
     --model "${MOLMO_PATH}" --served-model-name "${MOLMO_MODEL}" \
     --dtype bfloat16 --max-model-len 16384 \
-    --gpu-memory-utilization "${CAPX_MOLMO_GPU_UTIL:-0.28}" --max-num-seqs 8 \
+    --gpu-memory-utilization "${CAPX_MOLMO_GPU_UTIL:-0.12}" --max-num-seqs 8 \
     --trust-remote-code --enforce-eager \
     --attention-backend TRITON_ATTN --max-num-batched-tokens 32768 \
     --mm-encoder-attn-backend TORCH_SDPA ) > "${LOGS}/vllm_molmo.log" 2>&1 &
